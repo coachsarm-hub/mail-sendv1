@@ -1,0 +1,6 @@
+{
+  "name": "Student Email Management & Approval System",
+  "description": "ระบบบริหารจัดการรับ–ส่งอีเมลผู้เรียนและการอนุมัติก่อนส่ง พร้อม Cloud SQL, RBAC, Idempotency และ Gemini AI ช่วยวิเคราะห์อีเมล",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

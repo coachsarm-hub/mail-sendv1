@@ -45,6 +45,10 @@ const allowedOrigins = (process.env.CORS_ORIGIN || '')
   .filter(Boolean);
 
 app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+
   const origin = req.headers.origin;
   if (origin) {
     const allowAll = allowedOrigins.length === 0 || allowedOrigins.includes('*');
@@ -95,6 +99,17 @@ function isValidEmail(email: string): boolean {
 // Health endpoint (no DB probe)
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, mode: 'SANDBOX' });
+});
+
+// Readiness endpoint (verifies DB connectivity for Railway/cloud healthchecks)
+app.get('/api/health/ready', async (_req, res) => {
+  try {
+    await db.execute(sql`SELECT 1`);
+    res.json({ ok: true, db: 'connected', mode: 'SANDBOX' });
+  } catch (error) {
+    console.error('/api/health/ready DB check failed:', error);
+    res.status(503).json({ ok: false, db: 'disconnected' });
+  }
 });
 
 // All application API routes require Firebase ID Token verification

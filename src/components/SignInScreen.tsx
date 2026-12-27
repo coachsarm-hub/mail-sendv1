@@ -11,9 +11,27 @@ export function SignInScreen() {
     setError(null);
     try {
       await signInWithGoogle();
-    } catch (err) {
+    } catch (err: unknown) {
       console.error('Sign in failed:', err);
-      setError('ไม่สามารถเข้าสู่ระบบด้วย Google ได้ กรุณาลองใหม่อีกครั้ง');
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code)
+          : '';
+      if (code === 'auth/unauthorized-domain') {
+        setError(
+          `โดเมนนี้ (${window.location.hostname}) ยังไม่ได้รับอนุญาตใน Firebase Console (auth/unauthorized-domain)`,
+        );
+      } else if (code === 'auth/popup-blocked') {
+        setError('เบราว์เซอร์บล็อกหน้าต่างเข้าสู่ระบบ กรุณาอนุญาต Pop-up แล้วลองใหม่ (auth/popup-blocked)');
+      } else if (code === 'auth/popup-closed-by-user') {
+        setError('ปิดหน้าต่างเข้าสู่ระบบก่อนดำเนินการเสร็จสิ้น กรุณาลองใหม่อีกครั้ง');
+      } else {
+        setError(
+          code
+            ? `ไม่สามารถเข้าสู่ระบบด้วย Google ได้ (${code})`
+            : 'ไม่สามารถเข้าสู่ระบบด้วย Google ได้ กรุณาลองใหม่อีกครั้ง',
+        );
+      }
     } finally {
       setLoading(false);
     }

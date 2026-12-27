@@ -26,12 +26,14 @@ import {
   ALLOWED_TEMPLATE_VARIABLES,
   escapeCsvCell,
   extractTemplateVariables,
+  renderTemplateText,
   type UserRole,
 } from './src/lib/shared-types.ts';
 import {
   classifyInboundEmailWithAI,
   reviewCampaignContentWithAI,
 } from './src/lib/gemini-server.ts';
+import { getMailerMode, sendTransactionalEmail } from './src/lib/mailer.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -98,17 +100,100 @@ function isValidEmail(email: string): boolean {
 
 // Health endpoint (no DB probe)
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, mode: 'SANDBOX' });
+  res.json({ ok: true, mode: getMailerMode() });
 });
 
 // Readiness endpoint (verifies DB connectivity for Railway/cloud healthchecks)
 app.get('/api/health/ready', async (_req, res) => {
   try {
     await db.execute(sql`SELECT 1`);
-    res.json({ ok: true, db: 'connected', mode: 'SANDBOX' });
+    res.json({ ok: true, db: 'connected', mode: getMailerMode() });
   } catch (error) {
     console.error('/api/health/ready DB check failed:', error);
     res.status(503).json({ ok: false, db: 'disconnected' });
+  }
+});
+
+// Public Email Provider Webhook (Bounce / Complaint / Delivery updates)
+app.post('/api/webhooks/email-events', async (req, res) => {
+  try {
+    const expectedSecret = process.env.EMAIL_WEBHOOK_SECRET?.trim();
+    if (expectedSecret) {
+      const provided = req.headers['x-webhook-secret'];
+      if (provided !== expectedSecret) {
+        res.status(401).json({ error: 'Invalid webhook secret' });
+        return;
+      }
+    }
+
+    const eventType = String(req.body?.type || '').toLowerCase();
+    const data = req.body?.data || req.body || {};
+    const providerMessageId = typeof data.email_id === 'string' ? data.email_id : typeof data.providerMessageId === 'string' ? data.providerMessageId : null;
+    const recipientEmails: string[] = Array.isArray(data.to)
+      ? data.to.map((e: unknown) => normalizeEmail(String(e)))
+      : typeof data.email === 'string'
+        ? [normalizeEmail(data.email)]
+        : [];
+
+    if (!eventType || (!providerMessageId && recipientEmails.length === 0)) {
+      res.status(400).json({ error: 'Invalid webhook payload' });
+      return;
+    }
+
+    const isBounce = eventType.includes('bounce');
+    const isComplaint = eventType.includes('complain');
+
+    if (isBounce || isComplaint) {
+      const reason = isComplaint ? 'OPT_OUT' : 'HARD_BOUNCE';
+      for (const email of recipientEmails) {
+        if (!email) continue;
+        await db
+          .insert(suppressionList)
+          .values({
+            email,
+            reason,
+            source: 'WEBHOOK',
+            note: `Auto-added from webhook event: ${eventType}`,
+          })
+          .onConflictDoNothing();
+      }
+
+      if (providerMessageId) {
+        const matched = await db
+          .select()
+          .from(emailRecipients)
+          .where(eq(emailRecipients.providerMessageId, providerMessageId))
+          .limit(1);
+        if (matched.length > 0) {
+          const r = matched[0];
+          await db
+            .update(emailRecipients)
+            .set({
+              sendStatus: 'BOUNCED',
+              lastError: `Webhook: ${eventType}`,
+              updatedAt: new Date(),
+            })
+            .where(eq(emailRecipients.id, r.id));
+          await db.insert(emailLogs).values({
+            campaignId: r.campaignId,
+            campaignVersion: r.campaignVersion,
+            recipientId: r.id,
+            learnerId: r.learnerId,
+            email: r.email,
+            idempotencyKey: r.idempotencyKey,
+            eventType: 'BOUNCED',
+            providerMessageId,
+            errorCode: eventType,
+            errorMessage: 'Webhook reported bounce/complaint',
+          });
+        }
+      }
+    }
+
+    res.json({ ok: true, received: eventType });
+  } catch (error) {
+    console.error('/api/webhooks/email-events error:', error);
+    res.status(500).json({ error: 'Webhook processing failed' });
   }
 });
 
@@ -1326,8 +1411,87 @@ app.post('/api/campaigns/:id/send', requireRoles(['SUPER_ADMIN', 'ADMIN']), asyn
         continue;
       }
 
-      // Simulated provider accept
-      const msgId = `sim-${campaignId}-v${cmp.version}-${r.learnerId}-${Date.now().toString().slice(-4)}`;
+      // Deliver via configured Email Provider (Resend) or Sandbox simulation
+      const courseRows = await db.select().from(courses).where(eq(courses.courseId, cmp.courseId)).limit(1);
+      const course = courseRows[0];
+      const vars = {
+        learner_name: r.learnerName,
+        learner_id: r.learnerId,
+        course_name: course?.courseName ?? cmp.courseId,
+        course_id: cmp.courseId,
+        start_date: course?.startDate ?? '',
+        end_date: course?.endDate ?? '',
+        venue: course?.venue ?? '',
+        contact_email: process.env.EMAIL_FROM || 'support@mailflow.edu',
+      };
+      const sendResult = await sendTransactionalEmail({
+        to: r.email,
+        subject: renderTemplateText(cmp.subjectSnapshot, vars),
+        text: renderTemplateText(cmp.bodySnapshot, vars),
+        idempotencyKey: r.idempotencyKey,
+        campaignId,
+        campaignVersion: cmp.version,
+        learnerId: r.learnerId,
+      });
+
+      if (!sendResult.ok) {
+        failedCount++;
+        if (sendResult.isPermanentBounce) {
+          await db
+            .update(emailRecipients)
+            .set({
+              sendStatus: 'BOUNCED',
+              lastError: sendResult.errorMessage || 'Permanent delivery failure',
+              updatedAt: new Date(),
+            })
+            .where(eq(emailRecipients.id, r.id));
+          await db
+            .insert(suppressionList)
+            .values({
+              email: r.email.toLowerCase(),
+              reason: 'HARD_BOUNCE',
+              source: `CAMPAIGN:${campaignId}`,
+              note: sendResult.errorMessage || 'Auto-suppressed on permanent bounce',
+            })
+            .onConflictDoNothing();
+          await db.insert(emailLogs).values({
+            campaignId,
+            campaignVersion: cmp.version,
+            recipientId: r.id,
+            learnerId: r.learnerId,
+            email: r.email,
+            idempotencyKey: r.idempotencyKey,
+            eventType: 'BOUNCED',
+            errorCode: sendResult.errorCode || 'BOUNCE',
+            errorMessage: sendResult.errorMessage || 'Permanent bounce',
+          });
+        } else {
+          await db
+            .update(emailRecipients)
+            .set({
+              sendStatus: 'FAILED',
+              retryCount: r.retryCount + 1,
+              lastError: sendResult.errorMessage || 'Temporary delivery failure',
+              updatedAt: new Date(),
+            })
+            .where(eq(emailRecipients.id, r.id));
+          await db.insert(emailLogs).values({
+            campaignId,
+            campaignVersion: cmp.version,
+            recipientId: r.id,
+            learnerId: r.learnerId,
+            email: r.email,
+            idempotencyKey: r.idempotencyKey,
+            eventType: 'FAILED',
+            errorCode: sendResult.errorCode || 'TEMP_ERROR',
+            errorMessage: sendResult.errorMessage || 'Temporary error',
+            retryCount: r.retryCount + 1,
+          });
+        }
+        continue;
+      }
+
+      const msgId = sendResult.providerMessageId!;
       sentCount++;
       await db
         .update(emailRecipients)
@@ -1433,7 +1597,55 @@ app.post('/api/campaigns/:id/retry', requireRoles(['SUPER_ADMIN', 'ADMIN']), asy
       }
 
       if (r.sendStatus === 'FAILED') {
-        const msgId = `sim-retry-${campaignId}-${r.learnerId}-${Date.now().toString().slice(-4)}`;
+        const courseRows = await db.select().from(courses).where(eq(courses.courseId, cmp.courseId)).limit(1);
+        const course = courseRows[0];
+        const vars = {
+          learner_name: r.learnerName,
+          learner_id: r.learnerId,
+          course_name: course?.courseName ?? cmp.courseId,
+          course_id: cmp.courseId,
+          start_date: course?.startDate ?? '',
+          end_date: course?.endDate ?? '',
+          venue: course?.venue ?? '',
+          contact_email: process.env.EMAIL_FROM || 'support@mailflow.edu',
+        };
+        const sendResult = await sendTransactionalEmail({
+          to: r.email,
+          subject: renderTemplateText(cmp.subjectSnapshot, vars),
+          text: renderTemplateText(cmp.bodySnapshot, vars),
+          idempotencyKey: r.idempotencyKey,
+          campaignId,
+          campaignVersion: cmp.version,
+          learnerId: r.learnerId,
+        });
+
+        if (!sendResult.ok) {
+          stillFailed++;
+          await db
+            .update(emailRecipients)
+            .set({
+              sendStatus: sendResult.isPermanentBounce ? 'BOUNCED' : 'FAILED',
+              retryCount: r.retryCount + 1,
+              lastError: sendResult.errorMessage || 'Retry failed',
+              updatedAt: new Date(),
+            })
+            .where(eq(emailRecipients.id, r.id));
+          await db.insert(emailLogs).values({
+            campaignId,
+            campaignVersion: cmp.version,
+            recipientId: r.id,
+            learnerId: r.learnerId,
+            email: r.email,
+            idempotencyKey: r.idempotencyKey,
+            eventType: sendResult.isPermanentBounce ? 'BOUNCED' : 'FAILED',
+            errorCode: sendResult.errorCode || 'RETRY_ERROR',
+            errorMessage: sendResult.errorMessage || 'Retry failed',
+            retryCount: r.retryCount + 1,
+          });
+          continue;
+        }
+
+        const msgId = sendResult.providerMessageId!;
         sentCount++;
         retriedSent++;
         await db

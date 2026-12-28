@@ -20,102 +20,15 @@ import {
   RECIPIENT_STATUS_LABELS,
   renderTemplateText,
   type CampaignStatus,
-  type RecipientSendStatus,
   type UserRole,
 } from '../lib/shared-types.ts';
-
-interface CampaignSummary {
-  campaignId: string;
-  name: string;
-  objective: string;
-  courseId: string;
-  courseName: string;
-  templateId: string;
-  enrollmentStatuses: string[];
-  subjectSnapshot: string;
-  bodySnapshot: string;
-  attachmentName: string;
-  version: number;
-  status: CampaignStatus;
-  recipientCount: number;
-  sentCount: number;
-  failedCount: number;
-  skippedCount: number;
-  batchSize: number;
-  rateLimitPerMin: number;
-  aiRiskSummary: {
-    riskLevel: string;
-    warnings: string[];
-    suggestions: string[];
-    checkedVariables: string[];
-    footerOk: boolean;
-    analyzedAt: string;
-  } | null;
-  createdById: string;
-  createdByName: string;
-  approvedByName: string | null;
-  approvedAt: string | null;
-  rejectedReason: string | null;
-  updatedAt: string;
-}
-
-interface CampaignDetail {
-  campaign: CampaignSummary;
-  course: {
-    courseId: string;
-    courseName: string;
-    startDate: string;
-    endDate: string;
-    venue: string;
-  } | null;
-  recipients: Array<{
-    id: number;
-    learnerId: string;
-    learnerName: string;
-    email: string;
-    idempotencyKey: string;
-    sendStatus: RecipientSendStatus;
-    providerMessageId: string | null;
-    retryCount: number;
-    lastError: string | null;
-    sentAt: string | null;
-  }>;
-  approvalLogs: Array<{
-    approvalId: number;
-    campaignVersion: number;
-    approverName: string;
-    approverRole: string;
-    decision: string;
-    reason: string;
-    recipientSnapshotCount: number;
-    timestamp: string;
-  }>;
-  emailLogs: Array<{
-    logId: number;
-    eventType: string;
-    learnerId: string;
-    email: string;
-    idempotencyKey: string;
-    errorMessage: string | null;
-    timestamp: string;
-  }>;
-}
-
-interface CourseOpt {
-  courseId: string;
-  courseName: string;
-  startDate: string;
-  endDate: string;
-  venue: string;
-}
-
-interface TemplateOpt {
-  templateId: string;
-  name: string;
-  subject: string;
-  body: string;
-  version: number;
-}
+import { CampaignStatusBadge } from './campaigns/CampaignStatusBadge.tsx';
+import type {
+  CampaignDetail,
+  CampaignSummary,
+  CourseOpt,
+  TemplateOpt,
+} from './campaigns/types.ts';
 
 interface Props {
   userRole: UserRole;
@@ -1189,9 +1102,7 @@ export function CampaignsView({
                 </td>
               </tr>
             ) : (
-              filteredCampaigns.map((cmp) => {
-                const meta = CAMPAIGN_STATUS_META[cmp.status];
-                return (
+              filteredCampaigns.map((cmp) => (
                   <tr key={cmp.campaignId} className="hover:bg-slate-50/70">
                     <td className="py-3.5 px-5 font-mono text-xs text-slate-700 tabular-nums whitespace-nowrap">
                       {cmp.campaignId} · v{cmp.version}
@@ -1209,7 +1120,7 @@ export function CampaignsView({
                       สำเร็จ {cmp.sentCount} · ล้มเหลว {cmp.failedCount}
                     </td>
                     <td className="py-3.5 px-4 text-xs font-medium whitespace-nowrap">
-                      <span className={meta.colorClass}>{meta.label}</span>
+                      <CampaignStatusBadge status={cmp.status} />
                     </td>
                     <td className="py-3.5 px-5 text-right whitespace-nowrap">
                       <button
@@ -1221,8 +1132,7 @@ export function CampaignsView({
                       </button>
                     </td>
                   </tr>
-                );
-              })
+                ))
             )}
           </tbody>
         </table>

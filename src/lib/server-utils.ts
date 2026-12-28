@@ -1,6 +1,9 @@
 import { db } from '../db/index.ts';
 import { auditLogs } from '../db/schema.ts';
 import type { EffectiveActor } from '../middleware/auth.ts';
+import { cacheDel } from './redis.ts';
+
+export const DASHBOARD_CACHE_KEY = 'dashboard:summary';
 
 export async function writeAudit(
   actor: EffectiveActor,
@@ -22,6 +25,7 @@ export async function writeAudit(
     afterValue,
     source,
   });
+  void cacheDel(DASHBOARD_CACHE_KEY);
 }
 
 export function normalizeEmail(raw: string): string {

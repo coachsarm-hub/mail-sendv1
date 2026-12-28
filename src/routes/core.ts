@@ -14,6 +14,8 @@ import {
   users,
 } from '../db/schema.ts';
 import { ensureSandboxSeedData } from '../db/seed.ts';
+import { cacheGetJson, cacheSetJson } from '../lib/redis.ts';
+import { DASHBOARD_CACHE_KEY } from '../lib/server-utils.ts';
 import { requireRoles, type AuthRequest } from '../middleware/auth.ts';
 const router = Router();
 
@@ -92,6 +94,12 @@ router.post('/me/switch-persona', async (req: AuthRequest, res) => {
 // Dashboard KPIs & Overview
 router.get('/dashboard', requireRoles(['SUPER_ADMIN', 'ADMIN', 'STAFF']), async (_req: AuthRequest, res) => {
   try {
+    const cached = await cacheGetJson<Record<string, unknown>>(DASHBOARD_CACHE_KEY);
+    if (cached) {
+      res.setHeader('X-Cache', 'HIT');
+      res.json(cached);
+      return;
+    }
     const [
       courseList,
       learnerCountRes,
@@ -150,7 +158,7 @@ router.get('/dashboard', requireRoles(['SUPER_ADMIN', 'ADMIN', 'STAFF']), async 
       (duplicateCheck.rows[0] as { dups?: number } | undefined)?.dups ?? 0,
     );
 
-    res.json({
+    const payload = {
       summary: {
         totalCourses: courseList.length,
         totalLearners: learnerCountRes[0]?.count ?? 0,
@@ -168,7 +176,11 @@ router.get('/dashboard', requireRoles(['SUPER_ADMIN', 'ADMIN', 'STAFF']), async 
       pendingCampaigns: campaignList.filter((c) => c.status === 'PENDING_REVIEW').slice(0, 5),
       recentApprovals,
       googleSheetsConfig: sheetsSetting[0]?.value ?? null,
-    });
+    };
+
+    await cacheSetJson(DASHBOARD_CACHE_KEY, payload, 15);
+    res.setHeader('X-Cache', 'MISS');
+    res.json(payload);
   } catch (error) {
     console.error('/api/dashboard error:', error);
     res.status(500).json({ error: 'ไม่สามารถโหลดข้อมูลภาพรวมได้' });

@@ -5,6 +5,7 @@ import { fileURLToPath } from 'url';
 import { sql } from 'drizzle-orm';
 import { db } from './src/db/index.ts';
 import { getMailerMode } from './src/lib/mailer.ts';
+import { getRedisStatus } from './src/lib/redis.ts';
 import { requireAuth } from './src/middleware/auth.ts';
 import { createRateLimiter } from './src/middleware/rate-limit.ts';
 import webhooksRouter from './src/routes/webhooks.ts';
@@ -69,10 +70,19 @@ app.get('/api/health', (_req, res) => {
 app.get('/api/health/ready', async (_req, res) => {
   try {
     await db.execute(sql`SELECT 1`);
-    res.json({ ok: true, db: 'connected', mode: getMailerMode() });
+    res.json({
+      ok: true,
+      db: 'connected',
+      redis: getRedisStatus(),
+      mode: getMailerMode(),
+    });
   } catch (error) {
     console.error('/api/health/ready DB check failed:', error);
-    res.status(503).json({ ok: false, db: 'disconnected' });
+    res.status(503).json({
+      ok: false,
+      db: 'disconnected',
+      redis: getRedisStatus(),
+    });
   }
 });
 

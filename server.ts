@@ -22,6 +22,7 @@ import {
 } from './src/db/schema.ts';
 import { ensureSandboxSeedData } from './src/db/seed.ts';
 import { requireAuth, requireRoles, type AuthRequest, type EffectiveActor } from './src/middleware/auth.ts';
+import { createRateLimiter } from './src/middleware/rate-limit.ts';
 import {
   ALLOWED_TEMPLATE_VARIABLES,
   escapeCsvCell,
@@ -39,7 +40,34 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
+app.set('trust proxy', 1);
 app.use(express.json({ limit: '2mb' }));
+
+const apiRateLimiter = createRateLimiter({
+  windowMs: 60_000,
+  max: 120,
+  keyPrefix: 'api',
+});
+
+const aiRateLimiter = createRateLimiter({
+  windowMs: 60_000,
+  max: 20,
+  keyPrefix: 'ai',
+  message: 'เรียกใช้งาน AI ถี่เกินไป (จำกัด 20 ครั้ง/นาที) กรุณารอสักครู่',
+});
+
+const webhookRateLimiter = createRateLimiter({
+  windowMs: 60_000,
+  max: 60,
+  keyPrefix: 'webhook',
+});
+
+const portalAskRateLimiter = createRateLimiter({
+  windowMs: 60_000,
+  max: 15,
+  keyPrefix: 'portal-ask',
+  message: 'ส่งคำถามถี่เกินไป กรุณารอสักครู่แล้วลองใหม่อีกครั้ง',
+});
 
 const allowedOrigins = (process.env.CORS_ORIGIN || '')
   .split(',')
@@ -50,6 +78,10 @@ app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  if (process.env.NODE_ENV === 'production') {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
 
   const origin = req.headers.origin;
   if (origin) {
@@ -115,9 +147,13 @@ app.get('/api/health/ready', async (_req, res) => {
 });
 
 // Public Email Provider Webhook (Bounce / Complaint / Delivery updates)
-app.post('/api/webhooks/email-events', async (req, res) => {
+app.post('/api/webhooks/email-events', webhookRateLimiter, async (req, res) => {
   try {
     const expectedSecret = process.env.EMAIL_WEBHOOK_SECRET?.trim();
+    if (process.env.NODE_ENV === 'production' && !expectedSecret) {
+      res.status(503).json({ error: 'EMAIL_WEBHOOK_SECRET is not configured in production' });
+      return;
+    }
     if (expectedSecret) {
       const provided = req.headers['x-webhook-secret'];
       if (provided !== expectedSecret) {
@@ -197,8 +233,8 @@ app.post('/api/webhooks/email-events', async (req, res) => {
   }
 });
 
-// All application API routes require Firebase ID Token verification
-app.use('/api', requireAuth);
+// All application API routes require Firebase ID Token verification + API rate limiting
+app.use('/api', requireAuth, apiRateLimiter);
 
 // Resolve current user + auto-seed sandbox once on first visit
 app.get('/api/me', async (req: AuthRequest, res) => {
@@ -1738,7 +1774,7 @@ app.post('/api/campaigns/:id/cancel', requireRoles(['SUPER_ADMIN', 'ADMIN']), as
 });
 
 // Real Gemini AI Campaign Risk Review (Human-in-the-loop: suggests only, never approves!)
-app.post('/api/ai/review-campaign', requireRoles(['SUPER_ADMIN', 'ADMIN', 'STAFF']), async (req: AuthRequest, res) => {
+app.post('/api/ai/review-campaign', aiRateLimiter, requireRoles(['SUPER_ADMIN', 'ADMIN', 'STAFF']), async (req: AuthRequest, res) => {
   try {
     const actor = req.actor!;
     const schema = z.object({
@@ -1854,7 +1890,7 @@ app.post('/api/inbound/simulate', requireRoles(['SUPER_ADMIN', 'ADMIN', 'STAFF']
 });
 
 // Real Gemini AI Classification + Summary + Draft Reply (PII redacted + Prompt-Injection guarded)
-app.post('/api/ai/classify-inbound', requireRoles(['SUPER_ADMIN', 'ADMIN', 'STAFF']), async (req: AuthRequest, res) => {
+app.post('/api/ai/classify-inbound', aiRateLimiter, requireRoles(['SUPER_ADMIN', 'ADMIN', 'STAFF']), async (req: AuthRequest, res) => {
   try {
     const actor = req.actor!;
     const schema = z.object({ inboundId: z.number().int() });
@@ -2247,7 +2283,7 @@ app.get('/api/learner-portal', async (req: AuthRequest, res) => {
 });
 
 // Learner submits a question/reply from the portal
-app.post('/api/learner-portal/ask', async (req: AuthRequest, res) => {
+app.post('/api/learner-portal/ask', portalAskRateLimiter, async (req: AuthRequest, res) => {
   try {
     const actor = req.actor!;
     const schema = z.object({

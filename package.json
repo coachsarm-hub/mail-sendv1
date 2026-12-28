@@ -10,7 +10,8 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "db:push": "drizzle-kit push --config=src/db/drizzle.config.ts"
+    "db:push": "drizzle-kit push --config=src/db/drizzle.config.ts",
+    "db:push:force": "drizzle-kit push --config=src/db/drizzle.config.ts --force"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

@@ -5,6 +5,7 @@
     "buildCommand": "npm install --legacy-peer-deps && npm run build"
   },
   "deploy": {
+    "preDeployCommand": "npm run db:push:force",
     "startCommand": "NODE_ENV=production npm start",
     "healthcheckPath": "/api/health/ready",
     "healthcheckTimeout": 60,

@@ -1267,6 +1267,111 @@ app.post('/api/campaigns/:id/reject', requireRoles(['SUPER_ADMIN', 'ADMIN']), as
   }
 });
 
+async function deliverCampaignRecipient(params: {
+  campaignId: string;
+  campaignVersion: number;
+  courseId: string;
+  subjectSnapshot: string;
+  bodySnapshot: string;
+  course: {
+    courseName: string;
+    startDate: string;
+    endDate: string;
+    venue: string;
+  } | null;
+  recipient: typeof emailRecipients.$inferSelect;
+  incrementRetryOnSuccess: boolean;
+}): Promise<{ ok: boolean }> {
+  const { campaignId, campaignVersion, courseId, course, recipient: r, incrementRetryOnSuccess } = params;
+  const vars = {
+    learner_name: r.learnerName,
+    learner_id: r.learnerId,
+    course_name: course?.courseName ?? courseId,
+    course_id: courseId,
+    start_date: course?.startDate ?? '',
+    end_date: course?.endDate ?? '',
+    venue: course?.venue ?? '',
+    contact_email: process.env.EMAIL_FROM || 'support@mailflow.edu',
+  };
+
+  const sendResult = await sendTransactionalEmail({
+    to: r.email,
+    subject: renderTemplateText(params.subjectSnapshot, vars),
+    text: renderTemplateText(params.bodySnapshot, vars),
+    idempotencyKey: r.idempotencyKey,
+    campaignId,
+    campaignVersion,
+    learnerId: r.learnerId,
+  });
+
+  if (!sendResult.ok) {
+    const isBounce = Boolean(sendResult.isPermanentBounce);
+    await db
+      .update(emailRecipients)
+      .set({
+        sendStatus: isBounce ? 'BOUNCED' : 'FAILED',
+        retryCount: isBounce ? r.retryCount : r.retryCount + 1,
+        lastError: sendResult.errorMessage || 'Delivery failure',
+        updatedAt: new Date(),
+      })
+      .where(eq(emailRecipients.id, r.id));
+
+    if (isBounce) {
+      await db
+        .insert(suppressionList)
+        .values({
+          email: r.email.toLowerCase(),
+          reason: 'HARD_BOUNCE',
+          source: `CAMPAIGN:${campaignId}`,
+          note: sendResult.errorMessage || 'Auto-suppressed on permanent bounce',
+        })
+        .onConflictDoNothing();
+    }
+
+    await db.insert(emailLogs).values({
+      campaignId,
+      campaignVersion,
+      recipientId: r.id,
+      learnerId: r.learnerId,
+      email: r.email,
+      idempotencyKey: r.idempotencyKey,
+      eventType: isBounce ? 'BOUNCED' : 'FAILED',
+      errorCode: sendResult.errorCode || (isBounce ? 'BOUNCE' : 'TEMP_ERROR'),
+      errorMessage: sendResult.errorMessage || 'Delivery failure',
+      retryCount: isBounce ? r.retryCount : r.retryCount + 1,
+    });
+    return { ok: false };
+  }
+
+  const msgId = sendResult.providerMessageId!;
+  const nextRetryCount = incrementRetryOnSuccess ? r.retryCount + 1 : r.retryCount;
+  await db
+    .update(emailRecipients)
+    .set({
+      sendStatus: 'SENT',
+      providerMessageId: msgId,
+      retryCount: nextRetryCount,
+      lastError: null,
+      sentAt: new Date(),
+      updatedAt: new Date(),
+    })
+    .where(eq(emailRecipients.id, r.id));
+
+  await db.insert(emailLogs).values({
+    campaignId,
+    campaignVersion,
+    recipientId: r.id,
+    learnerId: r.learnerId,
+    email: r.email,
+    idempotencyKey: r.idempotencyKey,
+    eventType: 'SENT',
+    providerMessageId: msgId,
+    retryCount: nextRetryCount,
+  });
+
+  return { ok: true };
+}
+
 // Sandboxed Send Execution (enforces APPROVED status + Idempotency Key + SuppressionList check!)
 app.post('/api/campaigns/:id/send', requireRoles(['SUPER_ADMIN', 'ADMIN']), async (req: AuthRequest, res) => {
   try {
@@ -1288,6 +1393,9 @@ app.post('/api/campaigns/:id/send', requireRoles(['SUPER_ADMIN', 'ADMIN']), asyn
       });
       return;
     }
+
+    const courseRows = await db.select().from(courses).where(eq(courses.courseId, cmp.courseId)).limit(1);
+    const course = courseRows[0] ?? null;
 
     const recipients = await db
       .select()
@@ -1411,109 +1519,21 @@ app.post('/api/campaigns/:id/send', requireRoles(['SUPER_ADMIN', 'ADMIN']), asyn
         continue;
       }
 
-      // Deliver via configured Email Provider (Resend) or Sandbox simulation
-      const courseRows = await db.select().from(courses).where(eq(courses.courseId, cmp.courseId)).limit(1);
-      const course = courseRows[0];
-      const vars = {
-        learner_name: r.learnerName,
-        learner_id: r.learnerId,
-        course_name: course?.courseName ?? cmp.courseId,
-        course_id: cmp.courseId,
-        start_date: course?.startDate ?? '',
-        end_date: course?.endDate ?? '',
-        venue: course?.venue ?? '',
-        contact_email: process.env.EMAIL_FROM || 'support@mailflow.edu',
-      };
-      const sendResult = await sendTransactionalEmail({
-        to: r.email,
-        subject: renderTemplateText(cmp.subjectSnapshot, vars),
-        text: renderTemplateText(cmp.bodySnapshot, vars),
-        idempotencyKey: r.idempotencyKey,
+      const delivered = await deliverCampaignRecipient({
         campaignId,
         campaignVersion: cmp.version,
-        learnerId: r.learnerId,
+        courseId: cmp.courseId,
+        subjectSnapshot: cmp.subjectSnapshot,
+        bodySnapshot: cmp.bodySnapshot,
+        course,
+        recipient: r,
+        incrementRetryOnSuccess: false,
       });
-
-      if (!sendResult.ok) {
+      if (delivered.ok) {
+        sentCount++;
+      } else {
         failedCount++;
-        if (sendResult.isPermanentBounce) {
-          await db
-            .update(emailRecipients)
-            .set({
-              sendStatus: 'BOUNCED',
-              lastError: sendResult.errorMessage || 'Permanent delivery failure',
-              updatedAt: new Date(),
-            })
-            .where(eq(emailRecipients.id, r.id));
-          await db
-            .insert(suppressionList)
-            .values({
-              email: r.email.toLowerCase(),
-              reason: 'HARD_BOUNCE',
-              source: `CAMPAIGN:${campaignId}`,
-              note: sendResult.errorMessage || 'Auto-suppressed on permanent bounce',
-            })
-            .onConflictDoNothing();
-          await db.insert(emailLogs).values({
-            campaignId,
-            campaignVersion: cmp.version,
-            recipientId: r.id,
-            learnerId: r.learnerId,
-            email: r.email,
-            idempotencyKey: r.idempotencyKey,
-            eventType: 'BOUNCED',
-            errorCode: sendResult.errorCode || 'BOUNCE',
-            errorMessage: sendResult.errorMessage || 'Permanent bounce',
-          });
-        } else {
-          await db
-            .update(emailRecipients)
-            .set({
-              sendStatus: 'FAILED',
-              retryCount: r.retryCount + 1,
-              lastError: sendResult.errorMessage || 'Temporary delivery failure',
-              updatedAt: new Date(),
-            })
-            .where(eq(emailRecipients.id, r.id));
-          await db.insert(emailLogs).values({
-            campaignId,
-            campaignVersion: cmp.version,
-            recipientId: r.id,
-            learnerId: r.learnerId,
-            email: r.email,
-            idempotencyKey: r.idempotencyKey,
-            eventType: 'FAILED',
-            errorCode: sendResult.errorCode || 'TEMP_ERROR',
-            errorMessage: sendResult.errorMessage || 'Temporary error',
-            retryCount: r.retryCount + 1,
-          });
-        }
-        continue;
       }
-
-      const msgId = sendResult.providerMessageId!;
-      sentCount++;
-      await db
-        .update(emailRecipients)
-        .set({
-          sendStatus: 'SENT',
-          providerMessageId: msgId,
-          lastError: null,
-          sentAt: new Date(),
-          updatedAt: new Date(),
-        })
-        .where(eq(emailRecipients.id, r.id));
-      await db.insert(emailLogs).values({
-        campaignId,
-        campaignVersion: cmp.version,
-        recipientId: r.id,
-        learnerId: r.learnerId,
-        email: r.email,
-        idempotencyKey: r.idempotencyKey,
-        eventType: 'SENT',
-        providerMessageId: msgId,
-        retryCount: r.retryCount,
-      });
     }
 
     const nextStatus =
@@ -1562,6 +1582,9 @@ app.post('/api/campaigns/:id/retry', requireRoles(['SUPER_ADMIN', 'ADMIN']), asy
       return;
     }
 
+    const courseRows = await db.select().from(courses).where(eq(courses.courseId, cmp.courseId)).limit(1);
+    const course = courseRows[0] ?? null;
+
     const recipients = await db
       .select()
       .from(emailRecipients)
@@ -1597,79 +1620,22 @@ app.post('/api/campaigns/:id/retry', requireRoles(['SUPER_ADMIN', 'ADMIN']), asy
       }
 
       if (r.sendStatus === 'FAILED') {
-        const courseRows = await db.select().from(courses).where(eq(courses.courseId, cmp.courseId)).limit(1);
-        const course = courseRows[0];
-        const vars = {
-          learner_name: r.learnerName,
-          learner_id: r.learnerId,
-          course_name: course?.courseName ?? cmp.courseId,
-          course_id: cmp.courseId,
-          start_date: course?.startDate ?? '',
-          end_date: course?.endDate ?? '',
-          venue: course?.venue ?? '',
-          contact_email: process.env.EMAIL_FROM || 'support@mailflow.edu',
-        };
-        const sendResult = await sendTransactionalEmail({
-          to: r.email,
-          subject: renderTemplateText(cmp.subjectSnapshot, vars),
-          text: renderTemplateText(cmp.bodySnapshot, vars),
-          idempotencyKey: r.idempotencyKey,
+        const delivered = await deliverCampaignRecipient({
           campaignId,
           campaignVersion: cmp.version,
-          learnerId: r.learnerId,
+          courseId: cmp.courseId,
+          subjectSnapshot: cmp.subjectSnapshot,
+          bodySnapshot: cmp.bodySnapshot,
+          course,
+          recipient: r,
+          incrementRetryOnSuccess: true,
         });
-
-        if (!sendResult.ok) {
+        if (!delivered.ok) {
           stillFailed++;
-          await db
-            .update(emailRecipients)
-            .set({
-              sendStatus: sendResult.isPermanentBounce ? 'BOUNCED' : 'FAILED',
-              retryCount: r.retryCount + 1,
-              lastError: sendResult.errorMessage || 'Retry failed',
-              updatedAt: new Date(),
-            })
-            .where(eq(emailRecipients.id, r.id));
-          await db.insert(emailLogs).values({
-            campaignId,
-            campaignVersion: cmp.version,
-            recipientId: r.id,
-            learnerId: r.learnerId,
-            email: r.email,
-            idempotencyKey: r.idempotencyKey,
-            eventType: sendResult.isPermanentBounce ? 'BOUNCED' : 'FAILED',
-            errorCode: sendResult.errorCode || 'RETRY_ERROR',
-            errorMessage: sendResult.errorMessage || 'Retry failed',
-            retryCount: r.retryCount + 1,
-          });
           continue;
         }
-
-        const msgId = sendResult.providerMessageId!;
         sentCount++;
         retriedSent++;
-        await db
-          .update(emailRecipients)
-          .set({
-            sendStatus: 'SENT',
-            providerMessageId: msgId,
-            retryCount: r.retryCount + 1,
-            lastError: null,
-            sentAt: new Date(),
-            updatedAt: new Date(),
-          })
-          .where(eq(emailRecipients.id, r.id));
-        await db.insert(emailLogs).values({
-          campaignId,
-          campaignVersion: cmp.version,
-          recipientId: r.id,
-          learnerId: r.learnerId,
-          email: r.email,
-          idempotencyKey: r.idempotencyKey,
-          eventType: 'SENT',
-          providerMessageId: msgId,
-          retryCount: r.retryCount + 1,
-        });
       } else if (r.sendStatus === 'BOUNCED') {
         stillFailed++;
       }
